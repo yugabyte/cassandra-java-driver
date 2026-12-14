@@ -376,6 +376,9 @@ public class MetadataManager implements AsyncAutoCloseable {
         future.complete(null);
         return;
       }
+      // The map this reload replaces. Node and schema refreshes build their own map; if one of
+      // them publishes a map while this reload is loading, that map is newer than this one.
+      DefaultPartitionMetadata replaced = metadata.getDefaultPartitionMetadata().orElse(null);
       DefaultPartitionMetadata newPartitionMetadata;
       try {
         newPartitionMetadata = metadata.rebuildPartitionMap(metadata.getNodes(), context);
@@ -390,9 +393,16 @@ public class MetadataManager implements AsyncAutoCloseable {
                 if (error != null) {
                   future.completeExceptionally(error);
                 } else {
-                  // Swap into the current metadata (not a captured instance), so that a node or
-                  // schema refresh that ran in the meantime is not overwritten.
-                  if (!closeWasCalled) {
+                  if (closeWasCalled) {
+                    // Nothing to publish.
+                  } else if (metadata.getDefaultPartitionMetadata().orElse(null) != replaced) {
+                    LOG.debug(
+                        "[{}] A newer partition map was published while this one was loading, "
+                            + "discarding this one",
+                        logPrefix);
+                  } else {
+                    // Swap into the current metadata (not a captured instance), so that nodes
+                    // and keyspaces updated in the meantime are kept.
                     metadata = metadata.withPartitionMetadata(newPartitionMetadata);
                   }
                   future.complete(null);

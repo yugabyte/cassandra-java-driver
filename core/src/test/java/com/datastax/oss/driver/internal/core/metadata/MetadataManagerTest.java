@@ -340,6 +340,66 @@ public class MetadataManagerTest {
     assertThat(manager.getMetadata().getDefaultPartitionMetadata()).contains(oldMap);
   }
 
+  @Test
+  public void should_reload_partition_map_on_topology_refresh_when_node_list_is_unchanged()
+      throws Exception {
+    // Given: a node list refresh that changes nothing (so it builds no new partition map)
+    AtomicInteger nodeRefreshes = new AtomicInteger();
+    MetadataManager manager =
+        new MetadataManager(context) {
+          @Override
+          public CompletionStage<Void> refreshNodes() {
+            nodeRefreshes.incrementAndGet();
+            return CompletableFuture.completedFuture(null);
+          }
+        };
+    DefaultPartitionMetadata oldMap = mock(DefaultPartitionMetadata.class);
+    DefaultPartitionMetadata newMap = mock(DefaultPartitionMetadata.class);
+    when(newMap.loaded()).thenReturn(CompletableFuture.completedFuture(null));
+    PartitionTestMetadata metadata = new PartitionTestMetadata(oldMap, newMap);
+    adminEventLoopGroup
+        .submit(
+            () -> manager.apply((old, tokenMapEnabled, c) -> new MetadataRefresh.Result(metadata)))
+        .get(1, TimeUnit.SECONDS);
+
+    // When
+    CompletionStage<Void> refresh = manager.refreshTopology();
+
+    // Then: the node list was refreshed, and the partition map was reloaded anyway
+    assertThatStage(refresh).isSuccess();
+    assertThat(nodeRefreshes.get()).isEqualTo(1);
+    assertThat(metadata.rebuilds.get()).isEqualTo(1);
+    assertThat(manager.getMetadata().getDefaultPartitionMetadata()).contains(newMap);
+  }
+
+  @Test
+  public void should_not_overwrite_a_newer_partition_map_with_a_late_reload() throws Exception {
+    // Given: a reload whose system.partitions query has not answered yet
+    DefaultPartitionMetadata oldMap = mock(DefaultPartitionMetadata.class);
+    DefaultPartitionMetadata lateMap = mock(DefaultPartitionMetadata.class);
+    CompletableFuture<Void> lateLoad = new CompletableFuture<>();
+    when(lateMap.loaded()).thenReturn(lateLoad);
+    PartitionTestMetadata metadata = new PartitionTestMetadata(oldMap, lateMap);
+    MetadataManager manager = managerWith(metadata);
+    CompletionStage<Void> refresh = manager.refreshPartitionMap();
+    waitForPendingAdminTasks(() -> metadata.rebuilds.get() == 1);
+
+    // When: a schema or node refresh publishes a newer map, then the late reload answers
+    DefaultPartitionMetadata newerMap = mock(DefaultPartitionMetadata.class);
+    adminEventLoopGroup
+        .submit(
+            () ->
+                manager.apply(
+                    (old, tokenMapEnabled, c) ->
+                        new MetadataRefresh.Result(old.withPartitionMetadata(newerMap))))
+        .get(1, TimeUnit.SECONDS);
+    lateLoad.complete(null);
+
+    // Then
+    assertThatStage(refresh).isSuccess();
+    assertThat(manager.getMetadata().getDefaultPartitionMetadata()).contains(newerMap);
+  }
+
   /** A real MetadataManager whose current metadata is the given instance. */
   private MetadataManager managerWith(DefaultMetadata metadata) throws Exception {
     MetadataManager manager = new MetadataManager(context);

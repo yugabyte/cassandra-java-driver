@@ -505,20 +505,23 @@ public class ControlConnection implements EventCallback, AsyncAutoCloseable {
                       // no-op if it was initialized already).
                       context.getLoadBalancingPolicyWrapper().init();
                       // YugabyteDB: tablet leaders may have moved while we were disconnected,
-                      // even if the node list did not change.
-                      context
-                          .getMetadataManager()
-                          .refreshPartitionMap()
-                          .whenComplete(
-                              (v, partitionError) -> {
-                                if (partitionError != null) {
-                                  LOG.debug(
-                                      "[{}] Error while refreshing partition map after a "
-                                          + "successful reconnection",
-                                      logPrefix,
-                                      partitionError);
-                                }
-                              });
+                      // even if the node list did not change. With schema metadata enabled, the
+                      // schema refresh below rebuilds the partition map already.
+                      if (!context.getMetadataManager().isSchemaEnabled()) {
+                        context
+                            .getMetadataManager()
+                            .refreshPartitionMap()
+                            .whenComplete(
+                                (v, partitionError) -> {
+                                  if (partitionError != null) {
+                                    LOG.debug(
+                                        "[{}] Error while refreshing partition map after a "
+                                            + "successful reconnection",
+                                        logPrefix,
+                                        partitionError);
+                                  }
+                                });
+                      }
                       context
                           .getMetadataManager()
                           .refreshSchema(null, false, true)
