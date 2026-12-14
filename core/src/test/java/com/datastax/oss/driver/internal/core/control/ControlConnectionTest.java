@@ -559,4 +559,50 @@ public class ControlConnectionTest extends ControlConnectionTestBase {
     // first failure
     factoryHelper.verifyNoMoreCalls();
   }
+
+  @Test
+  public void should_not_reload_partition_map_on_reconnect_if_schema_refresh_does_it() {
+    // Given: the schema refresh after a reconnection rebuilds the partition map
+    when(metadataManager.isSchemaEnabled()).thenReturn(true);
+
+    // When
+    reconnectFromNode1ToNode2();
+
+    // Then
+    verify(metadataManager, VERIFY_TIMEOUT).refreshSchema(null, false, true);
+    verify(metadataManager, never()).refreshPartitionMap();
+  }
+
+  @Test
+  public void should_reload_partition_map_on_reconnect_if_schema_metadata_is_disabled() {
+    // Given
+    when(metadataManager.isSchemaEnabled()).thenReturn(false);
+
+    // When
+    reconnectFromNode1ToNode2();
+
+    // Then
+    verify(metadataManager, VERIFY_TIMEOUT).refreshPartitionMap();
+  }
+
+  private void reconnectFromNode1ToNode2() {
+    DriverChannel channel1 = newMockDriverChannel(1);
+    DriverChannel channel2 = newMockDriverChannel(2);
+    MockChannelFactoryHelper factoryHelper =
+        MockChannelFactoryHelper.builder(channelFactory)
+            .success(node1, channel1)
+            .failure(node1, "mock failure")
+            .success(node2, channel2)
+            .build();
+    CompletionStage<Void> initFuture = controlConnection.init(false, false, false);
+    factoryHelper.waitForCall(node1);
+    assertThatStage(initFuture)
+        .isSuccess(v -> assertThat(controlConnection.channel()).isEqualTo(channel1));
+
+    controlConnection.reconnectNow();
+    factoryHelper.waitForCall(node1);
+    factoryHelper.waitForCall(node2);
+    await().untilAsserted(() -> assertThat(controlConnection.channel()).isEqualTo(channel2));
+    verify(metadataManager, VERIFY_TIMEOUT).refreshNodes();
+  }
 }
