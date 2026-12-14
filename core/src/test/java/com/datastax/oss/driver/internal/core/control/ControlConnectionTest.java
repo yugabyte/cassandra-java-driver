@@ -326,6 +326,65 @@ public class ControlConnectionTest extends ControlConnectionTestBase {
   }
 
   @Test
+  public void should_move_off_re_resolved_contact_point_if_its_node_is_removed() {
+    // Given: every known node was down, so the control connection reconnected through a throwaway
+    // node for "localhost", which re-resolves to node1's address (127.0.0.1)
+    when(reconnectionSchedule.nextDelay()).thenReturn(Duration.ofNanos(1));
+    when(metadataManager.getProvidedContactPoints())
+        .thenReturn(ImmutableSet.of(new DefaultEndPoint(new InetSocketAddress("localhost", 9042))));
+    DriverChannel channel1 = newMockDriverChannel(1);
+    DriverChannel reResolvedChannel = newMockDriverChannel(1); // also 127.0.0.1
+    DriverChannel channel2 = newMockDriverChannel(2);
+    mockQueryPlan(node1);
+    when(channelFactory.connect(eq(node1), any(DriverChannelOptions.class)))
+        .thenReturn(CompletableFuture.completedFuture(channel1));
+    when(channelFactory.connect(eq(node2), any(DriverChannelOptions.class)))
+        .thenReturn(CompletableFuture.completedFuture(channel2));
+    when(channelFactory.connect(
+            argThat(n -> n != node1 && n != node2), any(DriverChannelOptions.class)))
+        .thenReturn(CompletableFuture.completedFuture(reResolvedChannel));
+    CompletionStage<Void> initFuture = controlConnection.init(false, false, false);
+    assertThatStage(initFuture).isSuccess();
+    mockQueryPlan();
+    channel1.close();
+    await()
+        .untilAsserted(() -> assertThat(controlConnection.channel()).isEqualTo(reResolvedChannel));
+
+    // When: node1 is removed, and node2 is available
+    mockQueryPlan(node2);
+    eventBus.fire(NodeStateEvent.removed(node1));
+
+    // Then: the control connection moves to node2. Node events match the control channel by
+    // address, so they apply even though it was opened through a throwaway node.
+    await().untilAsserted(() -> assertThat(controlConnection.channel()).isEqualTo(channel2));
+  }
+
+  @Test
+  public void should_keep_reconnecting_if_trying_re_resolved_contact_points_throws() {
+    // Given: initialized on node1, provided contact point is a host name
+    when(reconnectionSchedule.nextDelay()).thenReturn(Duration.ofNanos(1));
+    when(metadataManager.getProvidedContactPoints())
+        .thenReturn(ImmutableSet.of(new DefaultEndPoint(new InetSocketAddress("localhost", 9042))));
+    DriverChannel channel1 = newMockDriverChannel(1);
+    mockQueryPlan(node1);
+    when(channelFactory.connect(eq(node1), any(DriverChannelOptions.class)))
+        .thenReturn(CompletableFuture.completedFuture(channel1));
+    CompletionStage<Void> initFuture = controlConnection.init(false, false, false);
+    assertThatStage(initFuture).isSuccess();
+
+    // When: every known node is down, and creating the throwaway node for the re-resolved address
+    // throws
+    when(metricsFactory.newNodeUpdater(any(Node.class)))
+        .thenThrow(new RuntimeException("mock failure"));
+    mockQueryPlan();
+    channel1.close();
+
+    // Then: each attempt still completes, so the reconnection keeps trying on its schedule
+    verify(metadataManager, timeout(1000).atLeast(3)).getProvidedContactPoints();
+    verify(channelFactory, never()).connect(argThat(n -> n != node1), any());
+  }
+
+  @Test
   public void should_reconnect_if_node_becomes_ignored() {
     // Given
     when(reconnectionSchedule.nextDelay()).thenReturn(Duration.ofNanos(1));

@@ -55,7 +55,9 @@ import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -64,6 +66,7 @@ import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 import net.jcip.annotations.ThreadSafe;
 import org.slf4j.Logger;
@@ -287,6 +290,8 @@ public class ControlConnection implements EventCallback, AsyncAutoCloseable {
     // The last events received for each node
     private final Map<Node, DistanceEvent> lastDistanceEvents = new WeakHashMap<>();
     private final Map<Node, NodeStateEvent> lastStateEvents = new WeakHashMap<>();
+    // The re-resolved contact point addresses last logged at INFO (see tryReResolvedEndPoints)
+    private Set<EndPoint> lastLoggedReResolvedEndPoints;
 
     private SingleThreaded(InternalDriverContext context) {
       this.context = context;
@@ -413,50 +418,86 @@ public class ControlConnection implements EventCallback, AsyncAutoCloseable {
         result.complete(false);
         return;
       }
-      // DNS lookups can block for a while if the resolver is slow: keep them off the admin thread.
-      CompletableFuture.supplyAsync(() -> ContactPoints.reResolve(provided))
-          .whenCompleteAsync(
-              (resolved, lookupError) -> {
-                if (lookupError != null || closeWasCalled) {
-                  result.complete(false);
-                  return;
-                }
-                try {
-                  Queue<Node> candidates = new ArrayDeque<>();
-                  for (EndPoint endPoint : resolved) {
-                    if (!attempted.contains(endPoint)) {
-                      candidates.add(new DefaultNode(endPoint, context));
-                    }
+      // DNS lookups can block for a while if the resolver is slow. Run them on their own daemon
+      // thread, so that they hold neither the admin thread nor a pool shared with the application.
+      // There is never more than one: the reconnection waits for this attempt's result.
+      try {
+        Thread lookup =
+            new Thread(
+                () -> {
+                  Set<EndPoint> resolved;
+                  try {
+                    resolved = ContactPoints.reResolve(provided);
+                  } catch (Throwable t) {
+                    LOG.debug("[{}] Could not re-resolve contact points", logPrefix, t);
+                    resolved = Collections.emptySet();
                   }
-                  if (candidates.isEmpty()) {
-                    result.complete(false);
-                    return;
+                  Set<EndPoint> finalResolved = resolved;
+                  try {
+                    adminExecutor.execute(
+                        () -> tryReResolvedEndPoints(finalResolved, attempted, result));
+                  } catch (RejectedExecutionException e) {
+                    // The driver is shutting down and stops the reconnection anyway: nothing to do.
                   }
-                  LOG.info(
-                      "[{}] Could not reach any known node, "
-                          + "trying contact points re-resolved from DNS: {}",
-                      logPrefix,
-                      candidates);
-                  connect(
-                      candidates,
-                      null,
-                      false,
-                      () -> {
-                        result.complete(true);
-                        onSuccessfulReconnect();
-                      },
-                      e -> result.complete(false));
-                } catch (Throwable t) {
-                  // Complete the attempt in any case, otherwise the reconnection would never retry.
-                  Loggers.warnWithException(
-                      LOG,
-                      "[{}] Unexpected error while trying re-resolved contact points",
-                      logPrefix,
-                      t);
-                  result.complete(false);
-                }
-              },
-              adminExecutor);
+                },
+                logPrefix + "-contact-point-lookup");
+        lookup.setDaemon(true);
+        lookup.start();
+      } catch (Throwable t) {
+        // Complete the attempt in any case, otherwise the reconnection would never retry.
+        Loggers.warnWithException(
+            LOG, "[{}] Could not start the contact point lookup", logPrefix, t);
+        result.complete(false);
+      }
+    }
+
+    private void tryReResolvedEndPoints(
+        Set<EndPoint> resolved, Set<EndPoint> attempted, CompletableFuture<Boolean> result) {
+      assert adminExecutor.inEventLoop();
+      if (closeWasCalled) {
+        result.complete(false);
+        return;
+      }
+      try {
+        Set<EndPoint> endPoints = new LinkedHashSet<>(resolved);
+        endPoints.removeAll(attempted);
+        if (endPoints.isEmpty()) {
+          LOG.debug("[{}] Re-resolved contact points have no new address to try", logPrefix);
+          result.complete(false);
+          return;
+        }
+        // During a long outage this runs on every attempt: log at INFO only when the addresses
+        // change. Compare addresses, not nodes: the throwaway nodes are new on every attempt.
+        String message =
+            "[{}] Could not reach any known node, trying contact points re-resolved from DNS: {}";
+        if (endPoints.equals(lastLoggedReResolvedEndPoints)) {
+          LOG.debug(message, logPrefix, endPoints);
+        } else {
+          LOG.info(message, logPrefix, endPoints);
+          lastLoggedReResolvedEndPoints = endPoints;
+        }
+        Queue<Node> candidates = new ArrayDeque<>();
+        for (EndPoint endPoint : endPoints) {
+          candidates.add(new DefaultNode(endPoint, context));
+        }
+        connect(
+            candidates,
+            null,
+            false,
+            () -> {
+              result.complete(true);
+              onSuccessfulReconnect();
+            },
+            e -> {
+              LOG.debug("[{}] Could not connect to any re-resolved contact point", logPrefix, e);
+              result.complete(false);
+            });
+      } catch (Throwable t) {
+        // Complete the attempt in any case, otherwise the reconnection would never retry.
+        Loggers.warnWithException(
+            LOG, "[{}] Unexpected error while trying re-resolved contact points", logPrefix, t);
+        result.complete(false);
+      }
     }
 
     private void connect(
@@ -501,9 +542,12 @@ public class ControlConnection implements EventCallback, AsyncAutoCloseable {
                           Loggers.warnWithException(
                               LOG, "[{}] Authentication error", logPrefix, error);
                         } else {
-                          if (config
-                              .getDefaultProfile()
-                              .getBoolean(DefaultDriverOption.CONNECTION_WARN_INIT_ERROR)) {
+                          // Throwaway nodes (fireEvents false) are re-resolved contact points that
+                          // are retried on every attempt of an outage: keep their errors at debug.
+                          if (fireEvents
+                              && config
+                                  .getDefaultProfile()
+                                  .getBoolean(DefaultDriverOption.CONNECTION_WARN_INIT_ERROR)) {
                             Loggers.warnWithException(
                                 LOG,
                                 "[{}] Error connecting to {}, trying next node",
@@ -588,6 +632,7 @@ public class ControlConnection implements EventCallback, AsyncAutoCloseable {
     }
 
     private void onSuccessfulReconnect() {
+      lastLoggedReResolvedEndPoints = null;
       // If reconnectOnFailure was true and we've never connected before, complete the future now to
       // signal that the initialization is complete.
       boolean isFirstConnection = initFuture.complete(null);
