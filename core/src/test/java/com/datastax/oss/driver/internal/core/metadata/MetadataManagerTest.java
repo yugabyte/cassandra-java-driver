@@ -117,6 +117,7 @@ public class MetadataManagerTest {
         .extracting(Node::getEndPoint)
         .containsOnly(END_POINT2);
     assertThat(metadataManager.wasImplicitContactPoint()).isFalse();
+    assertThat(metadataManager.getProvidedContactPoints()).containsOnly(END_POINT2);
   }
 
   @Test
@@ -129,6 +130,8 @@ public class MetadataManagerTest {
         .extracting(Node::getEndPoint)
         .containsOnly(MetadataManager.DEFAULT_CONTACT_POINT);
     assertThat(metadataManager.wasImplicitContactPoint()).isTrue();
+    // The implicit default is not a provided contact point, so it is never re-resolved
+    assertThat(metadataManager.getProvidedContactPoints()).isEmpty();
   }
 
   @Test
